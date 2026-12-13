@@ -5,6 +5,9 @@
 #include <phydb/phydb.h> 
 #include "pwroute_component.h"
 #include "pin_edge.h"
+#include <utility>
+#include <cstddef>
+#include <limits>
 using namespace phydb;
 
 #if !defined(uint)
@@ -28,6 +31,7 @@ public:
     std::string layerName;
     std::string viaName;
     int width;
+    std::size_t connectionId = std::numeric_limits<std::size_t>::max();
     Wire() {
         coorX[0] = -1;
         coorY[0] = -1;
@@ -83,6 +87,11 @@ public:
     bool use_adj_mesh_point_flag_;
     std::set<Point2D<int>> powerM2Points;
     std::set<Point2D<int>> gndM2Points;
+    std::vector<Rect2D<double>> powerM2Rects;
+    std::vector<Rect2D<double>> gndM2Rects;
+    std::vector<Rect2D<double>> powerM3Rects;
+    std::vector<Rect2D<double>> gndM3Rects;
+
 };
 
 
@@ -109,10 +118,17 @@ class PWRoute {
     std::vector<double> layer_min_length_;
     std::map<int, int> layerid_2_trackid_;
     std::map<int, int> topLayerId_2_viaId_;
+    std::map<std::pair<int, int>, std::vector<int>> layerPair_2_viaIds_; //for tracking vias per Mi-Mi-1 pair
 
     std::vector<PWRouteComponent> components_;
 
     PWGND pwgnd_;
+    bool center_vias_ = false;
+    int m1_m2_min_cuts_ = 1;
+    int m1_m2_max_cuts_ = 0;
+    int m2_m3_min_cuts_ = 1;
+    int m2_m3_max_cuts_ = 0;
+
 
     int POWER_FOUND = 0;
     int POWER_UNFOUND = 0;
@@ -142,13 +158,15 @@ class PWRoute {
     void MarkUnusablePointComp(PWRouteComponent& component);
     void FindRowSNet(std::string componentName, std::string pinName, Rect2D<double> rect, int& powerY, int& gndY);
     void DetailedRouteSNet();
-    void DetailedRouteSNetComp(PWRouteComponent& component);
-    bool M2DetailedRouteSNet(PWRouteComponent& component, std::string signal, int signalY, 
-        std::vector<Wire>& Wires, Point2D<int>& powerPoint);
+    void RecordViaMetal(const LayerRect &metalLayer, const Point2D<double> &origin, std::vector<Rect2D<double>> &rects);
+    struct DetailedRouteIndexes;
+    void DetailedRouteSNetComp(PWRouteComponent& component, DetailedRouteIndexes& indexes);
+    bool M2DetailedRouteSNet(PWRouteComponent& component, std::string signal, int signalY, std::vector<Wire>& Wires, Point2D<int>& powerPoint,
+        DetailedRouteIndexes& indexes);
     void PlaceHighLayerVias(std::vector<Wire>& wires, int X, int Y, 
         std::string topLayerName, int viaIdx, int length, int viaDistance);
-    bool M1M3DetailedRouteSNet(PWRouteComponent& component, std::string signal, int signalY, 
-        std::vector<Wire>& Wires, Point2D<int>& powerPoint);
+    bool M1M3DetailedRouteSNet(PWRouteComponent& component, std::string signal, int signalY, std::vector<Wire>& Wires, Point2D<int>& powerPoint,
+        DetailedRouteIndexes& indexes);
 
     void findClosestTouchPoints(std::vector<Rect2D<double>>& rects, std::map<int, int>& closestPoint, 
         Track track, int expand, int signalY);
@@ -166,6 +184,10 @@ class PWRoute {
     bool OutOfComponent(PWRouteComponent& , int, int, int );
     void ExtractPinEdge(std::string , std::vector<Rect2D<double>>& , PinEdge& );
     bool SameSignalObsBlock(int touchX, int touchY, int h_extend, int v_extend, int M2_spacing, PinEdge& pin_edges);
+    bool PinCoversRect(const std::vector<Rect2D<double>> &pinRects, const Rect2D<double> &viaMetalRect);
+    bool GetViaCutCenterOffset(const LayerRect &cutLayer, Point2D<double> &center);
+
+
   public: 
     PWRoute() {}
     PWRoute(phydb::PhyDB* p) : db_ptr_(p){}
@@ -175,6 +197,8 @@ class PWRoute {
 
     void SetMeshWidthStep(int, int, int);
     void SetReinforcement(bool ); 
+    void SetCenterVias(bool center_vias);
+    void SetViaCutLimits(int m1_m2_min, int m1_m2_max, int m2_m3_min, int m2_m3_max);
     void RunPWRoute();
     void ExportToPhyDB();
 

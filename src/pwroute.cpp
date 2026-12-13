@@ -1,7 +1,11 @@
 
 #include <algorithm>
 #include <math.h>
+#include <cmath>
+#include <boost/polygon/polygon.hpp>
+#include <limits>
 #include "pwroute.h"
+#include "placed_rect_index.h"
 
 using namespace phydb;
 namespace pwroute {
@@ -39,10 +43,117 @@ void PWRoute::LinkTrackToLayer() {
     }
 }
 
+bool PWRoute::GetViaCutCenterOffset(const LayerRect &cutLayer, Point2D<double> &center) {
+
+    if (cutLayer.rects_.empty()) {
+        return false;
+    }
+
+    double lx = cutLayer.rects_[0].ll.x;
+    double ly = cutLayer.rects_[0].ll.y;
+    double ux = cutLayer.rects_[0].ur.x;
+    double uy = cutLayer.rects_[0].ur.y;
+
+    for (const auto &cut : cutLayer.rects_) {
+        lx = std::min(lx, cut.ll.x);
+        ly = std::min(ly, cut.ll.y);
+        ux = std::max(ux, cut.ur.x);
+        uy = std::max(uy, cut.ur.y);
+    }
+
+    center.x = (lx + ux) / 2.0;
+    center.y = (ly + uy) / 2.0;
+    return true;
+}
+
 void PWRoute::SetDefaultVia() {
-    bool debug = false;
+    // bool debug = false;
     auto layer_v = db_ptr_->GetTechPtr()->GetLayersRef();
     auto vias = db_ptr_->GetTechPtr()->GetLefViasRef();
+    layerPair_2_viaIds_.clear();
+
+    for (uint viaId = 0; viaId < vias.size(); viaId++) {
+        auto &via = vias[viaId];
+        auto &shapes = via.GetLayerRectsRef();
+        auto cutCount = shapes[1].rects_.size();//get rects in via layer
+        auto *tech = db_ptr_->GetTechPtr();
+
+        int lowerId = tech->GetLayerId(shapes[0].layer_name_);
+        int upperId = tech->GetLayerId(shapes[2].layer_name_);
+        auto pair = std::make_pair(lowerId, upperId);
+
+        layerPair_2_viaIds_[pair].push_back(viaId);
+
+        if (verbose_ >= debug) {
+            std::cout << "Via candidate for "
+                      << shapes[0].layer_name_
+                      << "-" << shapes[2].layer_name_
+                      << ": " << via.GetName()
+                      << " [id " << viaId << "]"
+                      << " cuts: " << cutCount
+                      << std::endl;
+
+            if (center_vias_) {
+                Point2D<double> center;
+
+                if (GetViaCutCenterOffset(shapes[1], center)) {
+                    std::cout << "Via cut center: " << via.GetName()
+                              << " offset: (" << center.x
+                              << ", " << center.y << ") um"
+                              << std::endl;
+                }
+                else {
+                    std::cout << "Invalid via: " << via.GetName()
+                              << " has no cut rectangles"
+                              << std::endl;
+                }
+            }
+        }
+    }
+
+    //for M1-M2 explicitly at the moment 
+    auto &m1m2Vias = layerPair_2_viaIds_.at(std::make_pair(0, 2));
+
+    std::stable_sort(
+        m1m2Vias.begin(),
+        m1m2Vias.end(),
+        [&vias](int firstId, int secondId) {
+            auto &first = vias[firstId].GetLayerRectsRef();
+            auto &second = vias[secondId].GetLayerRectsRef();
+            return first[1].rects_.size() > second[1].rects_.size();
+        });
+
+    if (verbose_ >= debug) {
+        std::cout << "M1-M2 search order:";
+        for (int viaId : m1m2Vias) {
+            std::cout << " " << vias[viaId].GetName();
+        }
+        std::cout << std::endl;
+    }
+    //end of explicity M1-M2
+    //for M2-M3 vias
+    auto &m2m3Vias = layerPair_2_viaIds_.at(std::make_pair(2, 4));
+
+    std::stable_sort(
+        m2m3Vias.begin(),
+        m2m3Vias.end(),
+        [&vias](int firstId, int secondId) {
+            auto &first = vias[firstId].GetLayerRectsRef();
+            auto &second = vias[secondId].GetLayerRectsRef();
+            return first[1].rects_.size() > second[1].rects_.size();
+        });
+
+    if (verbose_ >= debug) {
+        std::cout << "M2-M3 search order:";
+        for (int viaId : m2m3Vias) {
+            std::cout << " " << vias[viaId].GetName();
+        }
+        std::cout << std::endl;
+    }
+    //end of explicity M2-M3
+
+
+
     for(uint layerid = 0; layerid < layer_v.size(); layerid++) {
         if(layer_v[layerid].GetType() != phydb::LayerType::ROUTING)
             continue;
@@ -61,8 +172,6 @@ void PWRoute::SetDefaultVia() {
         }
         assert(found_lefvia_id != -1);
         topLayerId_2_viaId_[layerid] = found_lefvia_id;
-        if(debug)
-            std::cout << "layerid: " << layerid << " " << found_lefvia_id << std::endl;
     }
 }
 
@@ -844,10 +953,8 @@ void PWRoute::RouteSNet() {
     //MarkUnusablePoint();
     AdjMeshPointFlag();
     DetailedRouteSNet();
-    if(POWER_UNFOUND != 0 || GROUND_UNFOUND != 0)
-        std::cout << "ATTENTION: SOME CELLS FAIL TO ROUTE!" << std::endl;
     
-    //M3CloseViasPad();
+    M3CloseViasPad();
 
     std::cout << "power/ground routing done!" << std::endl;
 }
@@ -877,89 +984,377 @@ void PWRoute::AdjMeshPointFlag() {
    }
 }
 
-/*
-if there is a spacing violation for vias in adjacent grid points, add a pad to connect them
-*/
+// Inspect recorded M3 geometry and implement repair for M3 holes
 void PWRoute::M3CloseViasPad() {
-    
-   int dbuPerMicron = db_ptr_->GetDesignPtr()->GetUnitsDistanceMicrons();
-   auto layers = db_ptr_->GetLayersRef();
-   int M3_track_step = layers[detailed_route_layer].GetPitchX() * (double) dbuPerMicron;
-   auto* spacing_table = layers[detailed_route_layer].GetSpacingTable(); //M3 spacing table
-   
-   int viaIdx = topLayerId_2_viaId_[cluster_horizontal_layer]; //check the via of M3-M4
-   auto via = db_ptr_->GetTechPtr()->GetLefViasRef()[viaIdx];
-   auto rect = via.GetLayerRectsRef()[0].rects_[0];
-   double M3M4_via_h = rect.URX() - rect.LLX();
-   //double M3M4_via_v = rect.URY() - rect.LLY();
-   //int M3_spacing = spacing_table->GetSpacingForWidth(M3M4_via_h) * dbuPerMicron;
-   
-   for(auto p : pwgnd_.usedConnectionPoints) {
-      int x = p.x;
-      int y = p.y;
-      if(pwgnd_.usedConnectionPoints.find(Point2D<int>(x + M3_track_step, y)) 
-		      != pwgnd_.usedConnectionPoints.end()) {
-         Wire tmpWire;
-	 tmpWire.layerName = layers[detailed_route_layer].GetName();
-    	 tmpWire.width = M3_track_step + M3M4_via_h * dbuPerMicron;
-    	 tmpWire.coorX[0] = x + M3_track_step / 2;
-    	 tmpWire.coorY[0] = y;
-	 tmpWire.ext[0] = pwgnd_.hmeshWidth / 2;
-    	 tmpWire.coorX[1] = x + M3_track_step / 2;
-    	 tmpWire.coorY[1] = y;
-	 tmpWire.ext[1] = pwgnd_.hmeshWidth / 2;
-    	 tmpWire.numPathPoint = 2;
-    	 tmpWire.viaName = "";
-	
-	 //identify it is POWER or GROUND net
-	 int column = -1;
-         auto& xMesh = pwgnd_.xMesh;
-         for(uint i = 0; i < xMesh.size() - 1; i++) {
-            if(x > xMesh[i] && x < xMesh[i + 1]) {
-               column = i;
-               break;
-            }
-         }
-    	 if(column == -1) {
-            std::cout << "ERROR: used point is not in any column!" << std::endl;
-            exit(1);
-    	 }
-    
-         auto& poweryMesh = pwgnd_.poweryMesh[column];
-         auto& gndyMesh = pwgnd_.gndyMesh[column];
-         bool found = false;
-	 std::string signal;
-	 for(auto coorY : poweryMesh) {
-	    if(y == coorY) {
-	       found = true;
-	       signal = "POWER";
-	       break;
-	    }
-	 }
-	 if(!found) {
-	    for(auto coorY : gndyMesh) {
-	       if(y == coorY) {
-	          found = true;
-	          signal = "GROUND";
-		  break;
-	       }
-	    }
-	 }
+    auto onHalfDBU = [](double edge) {
+        double scaled = edge * 2.0;
+        return std::isfinite(scaled) && std::fabs(scaled - std::round(scaled)) < 1e-6;
+    };
 
-	 if(signal == "POWER") {
-	    pwgnd_.powerWires.push_back(tmpWire);
-	 }
-	 else if(signal == "GROUND") {
-            pwgnd_.gndWires.push_back(tmpWire);
-	 }
-	 else {
-	    std::cout << "ERROR: unable to find signal for point " << x << ", " << y << std::endl;
-	    exit(1);
-	 }
-      }
-   }
-    
+    auto inspect = [this, &onHalfDBU]( const char* supply, std::vector<Rect2D<double>>& rects, std::vector<Wire>& wires) {
+        std::size_t offLattice = 0;
+
+        for (const auto& rect : rects) {
+            bool fits =
+                onHalfDBU(rect.ll.x) &&
+                onHalfDBU(rect.ll.y) &&
+                onHalfDBU(rect.ur.x) &&
+                onHalfDBU(rect.ur.y);
+
+            if (!fits) {
+                ++offLattice;
+            }
+        }
+        std::cout << "M3 repair input: " << supply
+                  << " rectangles=" << rects.size()
+                  << " off-half-DBU=" << offLattice
+                  << std::endl;
+
+        if (offLattice != 0) {
+            return;
+        }
+        namespace bp = boost::polygon;
+        using Coord = long long;
+        bp::polygon_90_set_data<Coord> metal;
+        const double limit = static_cast<double>(std::numeric_limits<Coord>::max() / 2);
+
+        auto coordinate = [](double edge) {
+            return std::llround(edge * 2.0);
+        };
+
+        for (const auto& rect : rects) {
+            for (double edge : {rect.ll.x, rect.ll.y, rect.ur.x, rect.ur.y}) {
+                if (std::fabs(edge * 2.0) >= limit) {
+                    std::cout << "M3 repair input: " << supply
+                              << " coordinate out of range"
+                              << std::endl;
+                    return;
+                }
+            }
+            metal.insert(bp::rectangle_data<Coord>(
+                coordinate(rect.ll.x), coordinate(rect.ll.y),
+                coordinate(rect.ur.x), coordinate(rect.ur.y)));
+        }
+
+        std::vector<bp::polygon_90_with_holes_data<Coord>> polygons;
+        metal.get(polygons);
+
+        std::size_t holes = 0;
+
+        std::vector<Wire> pendingWires;
+        std::vector<Rect2D<double>> pendingRects;
+
+        const auto m3Name = db_ptr_->GetTechPtr()->GetLayersRef() [detailed_route_layer].GetName();
+
+        auto queuePatch = [&](const bp::rectangle_data<Coord>& piece) {
+            const Coord lx = bp::xl(piece);
+            const Coord ly = bp::yl(piece);
+            const Coord ux = bp::xh(piece);
+            const Coord uy = bp::yh(piece);
+            const Coord span = ux - lx;
+            const bool exact =
+                span > 0 && uy > ly &&
+                span % 2 == 0 && (lx + ux) % 4 == 0 &&
+                ly % 2 == 0 && uy % 2 == 0 &&
+                span / 2 <= std::numeric_limits<int>::max();
+            if (!exact) {
+                std::cout << "M3 repair not emitted: " << supply
+                          << " unsupported patch coordinates"
+                          << std::endl;
+                return false;
+            }
+            const Coord x = (lx + ux) / 4;
+            const Coord y0 = ly / 2;
+            const Coord y1 = uy / 2;
+            for (Coord value : {x, y0, y1}) {
+                if (value < std::numeric_limits<int>::lowest() || value > std::numeric_limits<int>::max()) {
+                    std::cout << "M3 repair not emitted: " << supply
+                              << " path coordinate out of range"
+                              << std::endl;
+                    return false;
+                }
+            }
+            Wire patch;
+            patch.layerName = m3Name;
+            patch.numPathPoint = 2;
+            patch.width = static_cast<int>(span / 2);
+            patch.coorX[0] = x;
+            patch.coorX[1] = x;
+            patch.coorY[0] = y0;
+            patch.coorY[1] = y1;
+            patch.ext[0] = 0;
+            patch.ext[1] = 0;
+            pendingWires.push_back(patch);
+            pendingRects.emplace_back(lx / 2.0, ly / 2.0, ux / 2.0, uy / 2.0);
+            return true;
+        };
+
+        //this simplifies identification of inward corners that have to be patched 
+        struct M3Shape {
+            bp::rectangle_data<Coord> bounds;
+            std::size_t connectionId;
+            bool isVia;
+            bool vertical;
+        };
+
+        std::vector<M3Shape> shapes;
+        bool shapesValid = true;
+
+        auto addShape = [&](const Rect2D<double>& r, std::size_t connectionId, bool isVia, bool vertical) {
+            for (double edge : {r.ll.x, r.ll.y, r.ur.x, r.ur.y}) {
+                if (!onHalfDBU(edge) || std::fabs(edge * 2.0) >= limit) {
+                    shapesValid = false;
+                    return;
+                }
+            }
+
+            if (r.ll.x >= r.ur.x || r.ll.y >= r.ur.y) {
+                shapesValid = false;
+                return;
+            }
+
+            shapes.push_back({bp::rectangle_data<Coord>(
+                    coordinate(r.ll.x), coordinate(r.ll.y),
+                    coordinate(r.ur.x), coordinate(r.ur.y)),
+                    connectionId, isVia, vertical });
+        };
+
+        std::map<std::string, std::vector<Rect2D<double>>> m3Masters;
+
+        for (auto& via : db_ptr_->GetTechPtr()->GetLefViasRef()) {
+            auto& footprints = m3Masters[via.GetName()];
+
+            for (const auto& layer : via.GetLayerRectsRef()) {
+                if (layer.layer_name_ == m3Name) {
+                    footprints.insert(footprints.end(), layer.rects_.begin(), layer.rects_.end());
+                }
+            }
+        }
+        const double dbuPerMicron = db_ptr_->GetDesignPtr()->GetUnitsDistanceMicrons();
+
+        const auto noConnection = std::numeric_limits<std::size_t>::max();
+
+        for (const auto& wire : wires) {
+            if (wire.connectionId == noConnection) {
+                continue;
+            }
+
+            if (wire.numPathPoint == 1) {
+                auto master = m3Masters.find(wire.viaName);
+
+                if (master == m3Masters.end()) {
+                    shapesValid = false;
+                    continue;
+                }
+
+                for (const auto& r : master->second) {
+                    Rect2D<double> placed(
+                        wire.coorX[0] + r.ll.x * dbuPerMicron,
+                        wire.coorY[0] + r.ll.y * dbuPerMicron,
+                        wire.coorX[0] + r.ur.x * dbuPerMicron,
+                        wire.coorY[0] + r.ur.y * dbuPerMicron);
+
+                    addShape(placed, wire.connectionId, true, true);
+                }
+            }
+            else if (wire.numPathPoint == 2 && wire.layerName == m3Name) {
+                if (wire.width <= 0) {
+                    shapesValid = false;
+                    continue;
+                }
+
+                const bool vertical = wire.coorX[0] == wire.coorX[1];
+
+                if (!vertical && wire.coorY[0] != wire.coorY[1]) {
+                    shapesValid = false;
+                    continue;
+                }
+                const double* along = vertical ? wire.coorY : wire.coorX;
+
+                const int lower = along[0] <= along[1] ? 0 : 1;
+                const int upper = 1 - lower;
+                const double halfWidth = wire.width / 2.0;
+
+                const double lowerExt = wire.ext[lower] >= 0 ? wire.ext[lower] : 0.0;
+                const double upperExt = wire.ext[upper] >= 0 ? wire.ext[upper] : 0.0;
+
+                const double low = along[lower] - lowerExt;
+                const double high = along[upper] + upperExt;
+
+                const double across = vertical ? wire.coorX[0] : wire.coorY[0];
+
+                Rect2D<double> placed = vertical
+                    ? Rect2D<double>( across - halfWidth, low, across + halfWidth, high)
+                    : Rect2D<double>(low, across - halfWidth, high, across + halfWidth);
+
+                addShape(placed, wire.connectionId, false, vertical);
+            }
+        }
+        if (!shapesValid) {
+            std::cout << "M3 corner repair unavailable: "
+                      << supply
+                      << " invalid attributed footprint"
+                      << std::endl;
+        }
+
+        bp::polygon_90_set_data<Coord> corners;
+        if (shapesValid) {
+            bp::polygon_90_set_data<Coord> cornerMetal;
+            for (const auto& shape : shapes) {
+                cornerMetal.insert(shape.bounds);
+            }
+            using Box = PlacedRectIndex::Box;
+            using Point = PlacedRectIndex::Point;
+            auto box = [](const bp::rectangle_data<Coord>& r) {
+                return Box(Point(bp::xl(r) / 2.0, bp::yl(r) / 2.0), Point(bp::xh(r) / 2.0, bp::yh(r) / 2.0));
+            };
+            PlacedRectIndex viaIndex;
+            for (std::size_t i = 0; i < shapes.size(); ++i) {
+                if (shapes[i].isVia) {
+                    viaIndex.insert(box(shapes[i].bounds), i);
+                }
+            }
+            for (const auto& wire : shapes) {
+                if (wire.isVia) continue;
+                const auto& w = wire.bounds;
+                std::vector<bp::rectangle_data<Coord>> contactRects{w};
+                auto contactBounds = w;
+                for (auto id : viaIndex.intersecting(box(w))) {
+                    const auto& ownVia = shapes[id];
+                    if (ownVia.connectionId != wire.connectionId) 
+                        continue;
+                    const auto& v = ownVia.bounds;
+                    bp::rectangle_data<Coord> r = wire.vertical
+                        ? bp::rectangle_data<Coord>(std::max(bp::xl(w), bp::xl(v)), bp::yl(v),
+                                                    std::min(bp::xh(w), bp::xh(v)), bp::yh(v))
+                        : bp::rectangle_data<Coord>( bp::xl(v), std::max(bp::yl(w), bp::yl(v)),
+                                                     bp::xh(v), std::min(bp::yh(w), bp::yh(v)));
+                    if (bp::xl(r) >= bp::xh(r) || bp::yl(r) >= bp::yh(r)) 
+                        continue;
+                    contactRects.push_back(r);
+                    contactBounds = bp::rectangle_data<Coord>(
+                        std::min(bp::xl(contactBounds), bp::xl(r)),
+                        std::min(bp::yl(contactBounds), bp::yl(r)),
+                        std::max(bp::xh(contactBounds), bp::xh(r)),
+                        std::max(bp::yh(contactBounds), bp::yh(r)));
+                }
+                for (auto id : viaIndex.intersecting(box(contactBounds))) {
+                    const auto& via = shapes[id];
+                    const auto& v = via.bounds;
+                    const bool contact = std::any_of(contactRects.begin(), contactRects.end(), [&](const bp::rectangle_data<Coord>& r) {
+                            return std::max(bp::xl(r), bp::xl(v)) < std::min(bp::xh(r), bp::xh(v)) &&
+                                   std::max(bp::yl(r), bp::yl(v)) < std::min(bp::yh(r), bp::yh(v));
+                        });
+                    if (!contact) continue;
+                    if (wire.vertical) {
+                        if (bp::xl(v) <= bp::xl(w) && bp::xh(v) >= bp::xh(w)) 
+                            continue;
+                        corners.insert(bp::rectangle_data<Coord>(bp::xl(w), bp::yl(v), bp::xh(w), bp::yh(v)));
+                    }
+                    else {
+                        if (bp::yl(v) <= bp::yl(w) && bp::yh(v) >= bp::yh(w)) 
+                            continue;
+                        corners.insert(bp::rectangle_data<Coord>(bp::xl(v), bp::yl(w), bp::xh(v), bp::yh(w)));
+                    }
+                }
+            }
+            using namespace boost::polygon::operators;
+            corners -= cornerMetal;
+        }
+
+        std::vector<bp::rectangle_data<Coord>> cornerPieces;
+        corners.get_rectangles(cornerPieces);
+        std::cout << "M3 corner candidates: " << supply
+                  << " rectangles=" << cornerPieces.size()
+                  << std::endl;
+        for (std::size_t i = 0; i < cornerPieces.size() && i < 10; ++i) {
+            const auto& r = cornerPieces[i];
+            std::cout << "M3 corner candidate: " << supply
+                      << " bounds-DBU=("
+                      << bp::xl(r) / 2.0 << ", "
+                      << bp::yl(r) / 2.0 << ")("
+                      << bp::xh(r) / 2.0 << ", "
+                      << bp::yh(r) / 2.0 << ")"
+                      << std::endl;
+        }
+
+
+        //Catch the holes made by two vias and their respective wires. Patch them
+        for (const auto& polygon : polygons) {
+            for (auto hole = bp::begin_holes(polygon); hole != bp::end_holes(polygon); ++hole) {
+                ++holes;
+
+                bp::polygon_90_set_data<Coord> missing;
+                missing.insert(*hole);
+                using namespace boost::polygon::operators;
+                missing -= metal;
+                std::vector<bp::rectangle_data<Coord>> pieces;
+                missing.get_rectangles(pieces);
+
+                for (const auto& piece : pieces) {
+                    if (!queuePatch(piece)) {
+                        return;
+                    }
+                }
+                if (holes <= 10) {
+                    bp::rectangle_data<Coord> bounds;
+                    bp::extents(bounds, *hole);
+
+                    std::cout << "M3 hole candidate: " << supply
+                              << " index=" << holes
+                              << " bounds-DBU=("
+                              << bp::xl(bounds) / 2.0 << ", "
+                              << bp::yl(bounds) / 2.0 << ")("
+                              << bp::xh(bounds) / 2.0 << ", "
+                              << bp::yh(bounds) / 2.0 << ")"
+                              << std::endl;
+                }
+            }
+        }
+        std::cout << "M3 hole candidates: " << supply
+                  << " total=" << holes
+                  << " (showing at most 10 bounds)"
+                  << std::endl;
+
+        const auto holePatchCount = pendingWires.size();
+
+        bp::polygon_90_set_data<Coord> holeFills;
+        for (const auto& r : pendingRects) {
+            holeFills.insert(bp::rectangle_data<Coord>(
+                                        coordinate(r.ll.x), coordinate(r.ll.y),
+                                        coordinate(r.ur.x), coordinate(r.ur.y)));
+        }
+
+        using namespace boost::polygon::operators;
+        corners -= holeFills;
+
+        cornerPieces.clear();
+        corners.get_rectangles(cornerPieces);
+
+        std::size_t rejectedCorners = 0;
+        for (const auto& piece : cornerPieces) {
+            if (!queuePatch(piece)) {
+                ++rejectedCorners;
+            }
+        }
+        const auto cornerPatchCount = pendingWires.size() - holePatchCount;
+
+        wires.insert(wires.end(), pendingWires.begin(), pendingWires.end());
+        rects.insert(rects.end(), pendingRects.begin(), pendingRects.end());
+
+        std::cout << "M3 hole fill: " << supply
+                  << " patches=" << holePatchCount
+                  << std::endl;
+
+        std::cout << "M3 corner fill: " << supply
+                  << " patches=" << cornerPatchCount
+                  << " rejected=" << rejectedCorners
+                  << std::endl;
+    };
+    inspect("POWER", pwgnd_.powerM3Rects, pwgnd_.powerWires);
+    inspect("GROUND", pwgnd_.gndM3Rects, pwgnd_.gndWires);
 }
+
 
 void PWRoute::ComputeMinLength() {
     auto& layers = db_ptr_->GetLayersRef();
@@ -986,6 +1381,39 @@ void PWRoute::SetReinforcement(bool use_reinforcement) {
     if(verbose_ > 0) 
        std::cout << "use_reinforcement_ set to: " << use_reinforcement_ << std::endl;
 }
+
+void PWRoute::SetCenterVias(bool center_vias) {
+    center_vias_ = center_vias;
+
+    if (verbose_ > none) {
+        std::cout << "center_vias_ set to: "
+                  << center_vias_ << std::endl;
+    }
+}
+
+void PWRoute::SetViaCutLimits(int m1_m2_min, int m1_m2_max, int m2_m3_min, int m2_m3_max) {
+    if (m1_m2_min < 0 || m1_m2_max < 0 || m2_m3_min < 0 || m2_m3_max < 0 ||
+        (m1_m2_max != 0 && m1_m2_min > m1_m2_max) || (m2_m3_max != 0 && m2_m3_min > m2_m3_max)) {
+        std::cerr << "ERROR: invalid via cut limits. "
+                  << "Limits must be nonnegative; "
+                  << "a nonzero maximum must be >= minimum."
+                  << std::endl;
+        exit(1);
+    }
+
+    m1_m2_min_cuts_ = m1_m2_min;
+    m1_m2_max_cuts_ = m1_m2_max;
+    m2_m3_min_cuts_ = m2_m3_min;
+    m2_m3_max_cuts_ = m2_m3_max;
+
+    if (verbose_ > none) {
+        std::cout << "M1-M2 cut limits: min=" << m1_m2_min_cuts_
+                  << " max=" << m1_m2_max_cuts_ << " (0=unlimited)\n";
+        std::cout << "M2-M3 cut limits: min=" << m2_m3_min_cuts_
+                  << " max=" << m2_m3_max_cuts_ << " (0=unlimited)\n";
+    }
+}
+
 
 void PWRoute::RunPWRoute() {
     if(verbose_ > none) {
@@ -1030,7 +1458,7 @@ void PWRoute::RunPWRoute() {
 
 phydb::SNet* PWRoute::FindSNet(SignalUse signal) {
     bool debug = false;
-    auto snet_ref_v = db_ptr_->GetSNetRef();
+    auto &snet_ref_v = db_ptr_->GetSNetRef();
     bool found = false;
     phydb::SNet* snet_ptr = nullptr;
     for(uint i = 0; i < snet_ref_v.size(); i++) {
